@@ -216,75 +216,78 @@ def process_unified_file(fasta_file: Path, output_dir: Path, embedder, prost_mod
         logging.info(f"No new sequences to process in {fasta_file.name}. Skipping.")
         return
 
-    f_bin = open(binary_out_file, 'a') if run_binary else None
-    f_fam = open(family_out_file, 'a') if run_family else None
-    
-    if f_bin and len(processed_binary_ids) == 0:
-        f_bin.write("protein_id\tprobability\tlength\n")
-    if f_fam and len(processed_family_ids) == 0:
-        pred_headers = '\t'.join(categories)
-        prob_headers = '\t'.join([f"{cat}_prob" for cat in categories])
-        f_fam.write(f"protein_id\tlength\t{pred_headers}\t{prob_headers}\n")
+    f_bin = None
+    f_fam = None
+    try:
+        f_bin = open(binary_out_file, 'a') if run_binary else None
+        f_fam = open(family_out_file, 'a') if run_family else None
 
-    for i in range(0, len(seqs_to_process), batch_size):
-        batch_items = seqs_to_process[i:i+batch_size]
-        valid_ids, valid_seqs = [], []
-        batch_esm_embeddings, batch_prost_embeddings = [], []
+        if f_bin and len(processed_binary_ids) == 0:
+            f_bin.write("protein_id\tprobability\tlength\n")
+        if f_fam and len(processed_family_ids) == 0:
+            pred_headers = '\t'.join(categories)
+            prob_headers = '\t'.join([f"{cat}_prob" for cat in categories])
+            f_fam.write(f"protein_id\tlength\t{pred_headers}\t{prob_headers}\n")
 
-        for seq_id, seq in batch_items:
-            try:
-                esm_emb = esmc_embedding_seq(seq, embedder, device)
-                prost_emb = prostt5_embedding_seq(seq, prost_tokenizer, prost_model)
-                L = min(esm_emb.size(0), prost_emb.size(0))
-                if L == 0: raise ValueError("Zero-length after alignment")
-                batch_esm_embeddings.append(esm_emb[:L])
-                batch_prost_embeddings.append(prost_emb[:L])
-                valid_ids.append(seq_id)
-                valid_seqs.append(seq)
-            except Exception as e:
-                logging.error(f"Failed to embed protein '{seq_id}'. Error: {e}")
+        for i in range(0, len(seqs_to_process), batch_size):
+            batch_items = seqs_to_process[i:i+batch_size]
+            valid_ids, valid_seqs = [], []
+            batch_esm_embeddings, batch_prost_embeddings = [], []
+
+            for seq_id, seq in batch_items:
+                try:
+                    esm_emb = esmc_embedding_seq(seq, embedder, device)
+                    prost_emb = prostt5_embedding_seq(seq, prost_tokenizer, prost_model)
+                    L = min(esm_emb.size(0), prost_emb.size(0))
+                    if L == 0: raise ValueError("Zero-length after alignment")
+                    batch_esm_embeddings.append(esm_emb[:L])
+                    batch_prost_embeddings.append(prost_emb[:L])
+                    valid_ids.append(seq_id)
+                    valid_seqs.append(seq)
+                except Exception as e:
+                    logging.error(f"Failed to embed protein '{seq_id}'. Error: {e}")
+                    continue
+
+            if not batch_esm_embeddings:
                 continue
 
-        if not batch_esm_embeddings:
-            continue
+            padded_esm = pad_sequence(batch_esm_embeddings, batch_first=True, padding_value=0.0)
+            padded_prost = pad_sequence(batch_prost_embeddings, batch_first=True, padding_value=0.0)
+            fused_batch = torch.cat([padded_esm, padded_prost], dim=-1)
+            del padded_esm, padded_prost, batch_esm_embeddings, batch_prost_embeddings
 
-        padded_esm = pad_sequence(batch_esm_embeddings, batch_first=True, padding_value=0.0)
-        padded_prost = pad_sequence(batch_prost_embeddings, batch_first=True, padding_value=0.0)
-        fused_batch = torch.cat([padded_esm, padded_prost], dim=-1) 
-        del padded_esm, padded_prost, batch_esm_embeddings, batch_prost_embeddings
+            if run_binary:
+                with torch.no_grad():
+                    logits_bin = binary_model(fused_batch)
+                    probs_bin = torch.sigmoid(logits_bin.squeeze(-1)).cpu().numpy()
+                for j, seq_id in enumerate(valid_ids):
+                    if seq_id not in processed_binary_ids:
+                        f_bin.write(f"{seq_id}\t{probs_bin[j]:.6f}\t{len(valid_seqs[j])}\n")
 
-        if run_binary:
-            with torch.no_grad():
-                logits_bin = binary_model(fused_batch)
-                probs_bin = torch.sigmoid(logits_bin.squeeze(-1)).cpu().numpy()
-            for j, seq_id in enumerate(valid_ids):
-                if seq_id not in processed_binary_ids:
-                    f_bin.write(f"{seq_id}\t{probs_bin[j]:.6f}\t{len(valid_seqs[j])}\n")
+            if run_family:
+                with torch.no_grad():
+                    logits_fam = family_model(fused_batch, mode='inference')
+                    probs_fam = torch.sigmoid(logits_fam).cpu().numpy()
+                    preds_fam = (probs_fam > 0.5).astype(int)
+                for j, seq_id in enumerate(valid_ids):
+                    if seq_id not in processed_family_ids:
+                        pred_str = '\t'.join(map(str, preds_fam[j]))
+                        prob_str = '\t'.join([f"{p:.3f}" for p in probs_fam[j]])
+                        f_fam.write(f"{seq_id}\t{len(valid_seqs[j])}\t{pred_str}\t{prob_str}\n")
 
-        if run_family:
-            with torch.no_grad():
-                logits_fam = family_model(fused_batch, mode='inference')
-                probs_fam = torch.sigmoid(logits_fam).cpu().numpy()
-                preds_fam = (probs_fam > 0.5).astype(int)
-            for j, seq_id in enumerate(valid_ids):
-                if seq_id not in processed_family_ids:
-                    pred_str = '\t'.join(map(str, preds_fam[j]))
-                    prob_str = '\t'.join([f"{p:.3f}" for p in probs_fam[j]])
-                    f_fam.write(f"{seq_id}\t{len(valid_seqs[j])}\t{pred_str}\t{prob_str}\n")
+            del fused_batch
 
-        del fused_batch
-
-        if (i // batch_size + 1) % memory_check_interval == 0:
-            if device.type == 'cuda':
-                total_memory = torch.cuda.get_device_properties(device).total_memory
-                allocated, cached = get_gpu_memory_info(device)
-                if cached > total_memory * 0.85: 
-                    gc.collect()
-                    torch.cuda.empty_cache()
-            logging.info(f"Processed {min(i + batch_size, len(seqs_to_process))} / {len(seqs_to_process)} remaining sequences...")
-
-    if f_bin: f_bin.close()
-    if f_fam: f_fam.close()
+            if (i // batch_size + 1) % memory_check_interval == 0:
+                if device.type == 'cuda':
+                    total_memory = torch.cuda.get_device_properties(device).total_memory
+                    allocated, cached = get_gpu_memory_info(device)
+                    if cached > total_memory * 0.85:
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                logging.info(f"Processed {min(i + batch_size, len(seqs_to_process))} / {len(seqs_to_process)} remaining sequences...")
+    finally:
+        if f_bin: f_bin.close()
+        if f_fam: f_fam.close()
     if device.type == 'cuda':
         gc.collect()
         torch.cuda.empty_cache()
@@ -301,6 +304,10 @@ def main():
     input_path = Path(args.input_path).resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.batch_size <= 0:
+        logging.error("batch_size must be a positive integer.")
+        return
 
     fasta_files = list(input_path.glob('*.faa')) if input_path.is_dir() else [input_path] if input_path.exists() else []
     if not fasta_files:
@@ -332,14 +339,14 @@ def main():
         if 'binary' in tasks_to_run:
             logging.info("Loading Binary Classification Model...")
             binary_model = mlp_classfier_with_attention(embed_dim=2176, out_dim=1, device=device, dtype=torch.float32)
-            binary_checkpoint = torch.load(args.binary_model_path, map_location=device, weights_only=False)
+            binary_checkpoint = torch.load(args.binary_model_path, map_location=device, weights_only=True)
             binary_model.load_state_dict(binary_checkpoint['model_state_dict'])
             binary_model.eval()
 
         if 'family' in tasks_to_run:
             logging.info("Loading Multi-label Family Classification Model...")
             family_model = MultiTaskModel(embed_dim=2176, out_dim=6, proj_dim=128, hidden_dim_ratio=2).to(device)
-            family_model.load_state_dict(torch.load(args.family_model_path, map_location=device))
+            family_model.load_state_dict(torch.load(args.family_model_path, map_location=device, weights_only=True))
             family_model.eval()
             
     except Exception as e:
